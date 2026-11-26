@@ -7,7 +7,7 @@
 //   2. Voice (fallback): if the page has no subtitles, captions come from the
 //      Whisper translation of the tab's audio, coloured by speaker.
 (() => {
-  const VERSION = 7;
+  const VERSION = 8;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
   document.querySelectorAll("#live-subs-overlay").forEach((el) => el.remove());
@@ -112,17 +112,18 @@
   ];
   const GENERIC = "[class*='subtitle' i], [class*='caption' i], [class*='timedtext' i]";
 
-  const hiddenRoots = new WeakSet();
   const hiddenEls = new Set();
   const hiddenTracks = new Set();
 
-  function hideInRoot(root, selector) {
-    if (hiddenRoots.has(root)) return;
-    hiddenRoots.add(root);
+  function hideInRoot(root) {
+    // Check the page itself (not a remembered flag): the style is removed when
+    // we fall back to voice mode and must be re-added when subtitles return.
+    const parent = root === document ? document.head : root;
+    if (parent.querySelector(":scope > style.live-subs-hide")) return;
     const style = document.createElement("style");
     style.className = "live-subs-hide";
     style.textContent = `${SITE_SELECTORS.join(",")} { opacity: 0 !important; }`;
-    (root === document ? document.head : root).appendChild(style);
+    parent.appendChild(style);
   }
 
   function overlapsVideo(el, vr) {
@@ -158,7 +159,7 @@
       for (const sel of SITE_SELECTORS) {
         const els = root.querySelectorAll(sel);
         if (!els.length) continue;
-        hideInRoot(root, sel);
+        hideInRoot(root);
         return cleanText([...els].map((e) => e.innerText || e.textContent || "").join("\n"));
       }
     }
