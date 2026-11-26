@@ -7,7 +7,7 @@
 //   2. Voice (fallback): if the page has no subtitles, captions come from the
 //      Whisper translation of the tab's audio, coloured by speaker.
 (() => {
-  const VERSION = 6;
+  const VERSION = 7;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
   document.querySelectorAll("#live-subs-overlay").forEach((el) => el.remove());
@@ -104,7 +104,8 @@
     ".player-timedtext-text-container",    // Netflix
     ".atvwebplayersdk-captions-text",      // Prime Video
     "[data-testid='CueBoxContainer']",     // Max
-    ".ytp-caption-window-container",       // YouTube CC
+    ".ytp-caption-window-container",       // YouTube CC (present even when CC is off)
+    ".ytp-caption-segment",                // YouTube CC text
     ".shaka-text-container",
     ".vjs-text-track-display",
     ".jw-captions",
@@ -165,10 +166,16 @@
     // 3. Generic: short text in a subtitle-ish element on top of the video.
     if (video) {
       const vr = video.getBoundingClientRect();
+      const videoArea = vr.width * vr.height;
       let best = null;
       for (const root of allRoots()) {
         for (const el of root.querySelectorAll(GENERIC)) {
           if (el === box || el.closest("button, [role=button], [role=menu], [role=dialog]")) continue;
+          // Never treat the player itself (or anything holding the video or
+          // its controls) as a subtitle – hiding it would blank the video.
+          if (el.contains(video) || el.querySelector("video, button, input, [role=button], [role=slider]")) continue;
+          const er = el.getBoundingClientRect();
+          if (er.width * er.height > videoArea * 0.4) continue;
           const t = cleanText(el.innerText || "");
           if (!t || t.length > 300 || !overlapsVideo(el, vr)) continue;
           if (!best || t.length > best.t.length) best = { el, t };
