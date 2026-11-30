@@ -501,7 +501,10 @@ async def main():
         elif kind == "player" and s.la is not None:
             t = float(msg.get("t") or 0)
             behind = msg.get("behind")
-            if not s.la.failed and not s.la.covers(t):
+            # Restart from the new position if it's outside what we fetched – or if we
+            # haven't lined up yet (we can't tell where a jump lands until we have).
+            jumped_early = msg.get("seek") and s.la.offset is None
+            if not s.la.failed and (jumped_early or not s.la.covers(t)):
                 log(f"LOOKAHEAD jump to {t:.1f}s (behind live: {behind}) outside fetched range: restarting there")
                 start_lookahead(s, s.la.url, t, behind)
             else:

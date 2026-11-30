@@ -512,8 +512,10 @@ class LookAhead:
                 f.consumer_pos = self.pos
                 if self.offset is not None:  # (before that we don't know what the viewer needs)
                     f.trim(self.pos - (60 if self.live else 10) * SR)
-                # Live, but far behind live: plenty of audio, so use the long windows too.
-                window = LIVE_WINDOW_S if self.live and avail - self.pos < WINDOW_S * SR else WINDOW_S
+                # Live: short windows to get ahead quickly; once comfortably ahead (and with
+                # plenty of audio, e.g. far behind live) the long windows translate better.
+                short = self.live and (avail - self.pos < WINDOW_S * SR or self.ahead() < READY_AHEAD_S)
+                window = LIVE_WINDOW_S if short else WINDOW_S
 
                 if self.live and self.offset is None:
                     pass  # wait until we know where the viewer is
