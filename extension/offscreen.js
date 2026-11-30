@@ -34,6 +34,7 @@ function connect() {
     }
   };
   ws.onclose = () => {
+    caption("disconnected");
     caption("status", "Translator not running — open the Live Subtitles app (retrying…)");
     setTimeout(connect, 2000);
   };
@@ -45,8 +46,8 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "translate") {
     sendJSON({ type: "translate", id: msg.id, text: msg.text });
   } else if (msg.type === "lookahead" || msg.type === "lookahead_stop" || msg.type === "player") {
-    const { type, url, t, rate, paused, seek } = msg;
-    sendJSON({ type, url, t, rate, paused, seek });
+    const { type, url, t, rate, paused, seek, behind } = msg;
+    sendJSON({ type, url, t, rate, paused, seek, behind });
   } else if (msg.type === "audio_pause") {
     audioPaused = !!msg.paused;
     sendJSON({ type: "pause", paused: audioPaused });

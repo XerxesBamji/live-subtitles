@@ -11,7 +11,7 @@
 //   3. Voice (fallback): anywhere else, captions come from the Whisper
 //      translation of the tab's audio as it plays, coloured by speaker.
 (() => {
-  const VERSION = 9;
+  const VERSION = 10;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
   document.querySelectorAll("#live-subs-overlay").forEach((el) => el.remove());
@@ -312,6 +312,7 @@
     id: null, started: false, state: "off", live: null, from: null, upto: null, done: false, message: "",
     cues: [], held: false, heldAt: 0, override: false, video: null, lastSent: 0, liveSeekAt: 0,
     shown: null, liveHoldUntil: 0, livePaused: false,
+    connected: false, // to the translator (look-ahead needs it)
   };
 
   function ytVideoId() {
@@ -324,8 +325,15 @@
   const laActive = () => !!la.id && la.started && la.state !== "failed";
   const send = (msg) => chrome.runtime.sendMessage(msg).catch(() => {});
 
+  // Live: how far behind the live edge you are (null if the player won't say).
+  function behindLive(v) {
+    const n = v.seekable.length;
+    const edge = n ? v.seekable.end(n - 1) : NaN;
+    return Number.isFinite(edge) ? Math.max(0, edge - v.currentTime) : null;
+  }
+
   function sendPlayer(v, seek = false) {
-    send({ type: "player", t: v.currentTime, rate: v.playbackRate, paused: v.paused, seek });
+    send({ type: "player", t: v.currentTime, rate: v.playbackRate, paused: v.paused, seek, behind: behindLive(v) });
     la.lastSent = Date.now();
   }
 
@@ -383,11 +391,12 @@
     if (!la.id || !v) return;
     attachVideo(v);
     if (adShowing()) return; // the <video> is playing an ad; its time means nothing to us
+    if (!la.connected) return;
     if (!la.started) {
       la.started = true;
       la.state = "starting";
       la.message = "Fetching audio from YouTube…";
-      send({ type: "lookahead", url: `https://www.youtube.com/watch?v=${la.id}`, t: v.currentTime });
+      send({ type: "lookahead", url: `https://www.youtube.com/watch?v=${la.id}`, t: v.currentTime, behind: behindLive(v) });
       sendPlayer(v);
     }
     if (la.state === "failed") return;
@@ -482,7 +491,15 @@
         laReset();
         break;
       case "connected": // (re)connected to the translator: start look-ahead afresh
+        la.connected = true;
         if (la.started) { la.started = false; la.state = "off"; }
+        return;
+      case "disconnected": // translator gone: stop waiting on it, show why
+        laRelease();
+        la.connected = false;
+        la.started = false;
+        la.state = "off";
+        la.liveHoldUntil = 0;
         return;
       case "cues":
         addCues(msg.cues);
@@ -526,6 +543,7 @@
         subMode = false;
         restoreOriginals();
         laReset();
+        la.connected = false;
         break;
     }
     render();

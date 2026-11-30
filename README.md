@@ -85,7 +85,8 @@ On a YouTube video, after you click the extension button:
   briefly again. Press play yourself at any time to skip the wait.
 - **Live streams:** the video jumps back to about 25 seconds behind live,
   so the translator can read ahead of you. You'll see *Lining up with the
-  stream…* for a few seconds, then timed subtitles.
+  stream…* for a few seconds, then timed subtitles. You can rewind anywhere
+  in the stream, even hours back. It lines up again from there.
 - **Live streams that can't be rewound:** it says so and uses voice
   listening instead.
 

@@ -495,19 +495,20 @@ async def main():
                 s.heard_speech = False
             print(f"Audio listening {'paused – using on-screen subtitles' if s.paused else 'resumed'}.", flush=True)
         elif kind == "lookahead":
-            start_lookahead(s, msg.get("url", ""), float(msg.get("t") or 0))
+            start_lookahead(s, msg.get("url", ""), float(msg.get("t") or 0), msg.get("behind"))
         elif kind == "lookahead_stop":
             stop_lookahead(s)
         elif kind == "player" and s.la is not None:
             t = float(msg.get("t") or 0)
+            behind = msg.get("behind")
             if not s.la.failed and not s.la.covers(t):
-                log(f"LOOKAHEAD jump to {t:.1f}s outside translated range: restarting there")
-                start_lookahead(s, s.la.url, t)
+                log(f"LOOKAHEAD jump to {t:.1f}s (behind live: {behind}) outside fetched range: restarting there")
+                start_lookahead(s, s.la.url, t, behind)
             else:
                 s.la.player_update(t, time.time(), float(msg.get("rate") or 1.0),
-                                   bool(msg.get("paused")), bool(msg.get("seek")))
+                                   bool(msg.get("paused")), bool(msg.get("seek")), behind)
 
-    def start_lookahead(s, url, t):
+    def start_lookahead(s, url, t, behind=None):
         stop_lookahead(s)
         if not re.match(r"https://www\.youtube\.com/watch\?v=[\w-]{11}$", url):
             return
@@ -519,7 +520,8 @@ async def main():
                 pass
         if speakers:
             speakers.reset()
-        s.la = LookAhead(url, t, tr, MODELS[args.lookahead_model], speakers, send, log, good_segment)
+        s.la = LookAhead(url, t, tr, MODELS[args.lookahead_model], speakers, send, log, good_segment,
+                         float(behind) if behind is not None else None)
         s.buf = np.zeros(0, np.float32)
         s.heard_speech = False
         print(f"Look-ahead subtitles for {url} (from {t:.0f}s)", flush=True)

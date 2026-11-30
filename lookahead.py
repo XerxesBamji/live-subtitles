@@ -8,15 +8,22 @@ extension can show it the moment the person starts speaking.
 
   • Normal videos: audio is fetched from the current position, ~60× faster
     than real time, so the translator quickly gets minutes ahead.
-  • Live streams: you watch ~20 s behind live (YouTube's rewind buffer); the
-    translator reads the stream at the live edge, which is 20 s in your future.
+  • Live streams: you watch ~25 s behind live (or wherever you've rewound to);
+    the translator downloads the stream's numbered 5 s audio pieces from your
+    position onwards. YouTube keeps every piece back to the start of the
+    stream, even though its playlist only lists the last hour.
 
 Timing: for live streams the fetched audio is lined up with what the tab is
 actually playing by matching the two audio signals (cross-correlation), so
 subtitles stay in sync no matter how YouTube buffers.
 """
 import asyncio
+import math
 import os
+import re
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 import threading
@@ -33,6 +40,8 @@ WINDOW_S = 24.0          # audio per Whisper call (Whisper works in 30 s windows
 LIVE_WINDOW_S = 8.0      # live: smaller windows so cues are ready well before the viewer
 VOD_AHEAD_MAX_S = 240.0  # don't translate more than this far ahead of the viewer
 READY_AHEAD_S = 8.0      # "ready" once this much is translated ahead of the viewer
+LIVE_LEAD_IN_S = 20.0    # live: start fetching this far before the viewer's position
+SYNC_GIVE_UP = 10        # live: failed matches (≈3 s apart) before falling back to listening
 MAX_CUE_CHARS = 84       # split long sentences into ~2-line subtitles
 
 
@@ -61,6 +70,39 @@ def ensure_ytdlp(log=print):
     threading.Thread(target=work, daemon=True).start()
 
 
+def live_info(stream: str):
+    """From a live HLS playlist: (segment seconds, newest segment number, segment URL template).
+    The template has '{sq}' where the segment number goes, or is None if unrecognised."""
+    with urllib.request.urlopen(stream, timeout=15) as r:
+        text = r.read().decode("utf-8", "replace")
+    target = re.search(r"#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)", text)
+    first_sq = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text)
+    count = text.count("#EXTINF")
+    seg = float(target.group(1)) if target else 5.0
+    head = int(first_sq.group(1)) + count - 1 if first_sq and count else None
+    url = next((l for l in text.splitlines() if l.startswith("http")), "")
+    tpl = re.sub(r"/sq/\d+/", "/sq/{sq}/", url, count=1) if "/sq/" in url else None
+    return seg, head, tpl
+
+
+def fetch_segment(tpl: str, sq: int):
+    """One numbered live audio piece (bytes), or None if it doesn't exist yet."""
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(tpl.replace("{sq}", str(sq)), timeout=20) as r:
+                data = r.read()
+            return data or None
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 204):
+                return None
+            if attempt == 2:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 2:
+                raise
+        time.sleep(1.0)
+
+
 def ffmpeg_path():
     exe = shutil.which("ffmpeg")
     if exe:
@@ -77,7 +119,7 @@ def resolve_stream(url: str):
     Prefers YouTube's HLS audio (233/234): it arrives ~60× faster than real time
     and seeks instantly, while the plain audio file is throttled to ~2×."""
     hit = _resolved.get(url)
-    if hit and time.time() - hit[0] < 3600 and not hit[2]:
+    if hit and time.time() - hit[0] < (600 if hit[2] else 3600):
         return hit[1], hit[2]
     out = subprocess.run(
         [YTDLP, "-q", "--no-warnings", "--no-playlist", "-f", "234/233/bestaudio/best",
@@ -98,9 +140,12 @@ class Fetcher:
     Sample indexes are absolute (from where the fetch started) even after
     old audio has been trimmed away."""
 
-    def __init__(self, stream: str, live: bool, start_s: float = 0.0):
+    def __init__(self, stream: str, live: bool, start_s: float = 0.0, live_index: int = -14,
+                 seg_tpl: str = None, start_sq: int = None):
         self.live = live
         self.start_s = start_s
+        self.live_index = live_index
+        self.seg_tpl, self.start_sq = seg_tpl, start_sq  # live: download numbered pieces ourselves
         self.chunks, self.total, self.base = [], 0, 0
         self.lock = threading.Lock()
         self.done = False
@@ -112,28 +157,72 @@ class Fetcher:
 
     def _run(self, stream):
         try:
+            if self.seg_tpl is not None:
+                cmd = [ffmpeg_path(), "-loglevel", "error", "-f", "aac", "-i", "pipe:0",
+                       "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"]
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL)
+                threading.Thread(target=self._feed_segments, daemon=True).start()
+                self._read()
+                return
             cmd = [ffmpeg_path(), "-nostdin", "-loglevel", "error"]
             if self.live:
-                cmd += ["-live_start_index", "-14"]   # start ~70 s back: covers the viewer's position
+                cmd += ["-live_start_index", str(self.live_index)]  # how many pieces back from live
             elif self.start_s > 0:
                 cmd += ["-ss", f"{self.start_s:.2f}"]
             cmd += ["-i", stream, "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"]
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            while not self.stopped:
-                if not self.live and self.total - self.consumer_pos > 600 * SR:
-                    time.sleep(0.5)  # far enough ahead; don't hog the network
-                    continue
-                data = self.proc.stdout.read(SR * 4 // 2)  # 0.5 s
-                if not data:
-                    break
-                arr = np.frombuffer(data[: len(data) // 4 * 4], dtype=np.float32)
-                with self.lock:
-                    self.chunks.append(arr)
-                    self.total += len(arr)
+            self._read()
         except Exception as e:
-            self.error = str(e)
+            self.error = self.error or str(e)
         finally:
             self.done = True
+
+    def _read(self):
+        while not self.stopped:
+            if not self.live and self.total - self.consumer_pos > 600 * SR:
+                time.sleep(0.5)  # far enough ahead; don't hog the network
+                continue
+            data = self.proc.stdout.read(SR * 4 // 2)  # 0.5 s
+            if not data:
+                break
+            arr = np.frombuffer(data[: len(data) // 4 * 4], dtype=np.float32)
+            with self.lock:
+                self.chunks.append(arr)
+                self.total += len(arr)
+
+    def _feed_segments(self):
+        """Live: download pieces start_sq, start_sq+1, … (6 at a time) into ffmpeg,
+        then keep up with the live edge, waiting for each new piece."""
+        sq, pending = self.start_sq, {}
+        at_edge = False
+        try:
+            with ThreadPoolExecutor(6) as pool:
+                while not self.stopped:
+                    if self.total - self.consumer_pos > 600 * SR:
+                        time.sleep(0.5)  # far enough ahead of the viewer
+                        continue
+                    for n in range(sq, sq + (1 if at_edge else 6)):
+                        if n not in pending:
+                            pending[n] = pool.submit(fetch_segment, self.seg_tpl, n)
+                    data = pending.pop(sq).result()
+                    if data is None:          # not published yet: we're at live
+                        for f in pending.values():
+                            f.cancel()
+                        pending.clear()
+                        at_edge = True
+                        time.sleep(1.0)
+                        continue
+                    self.proc.stdin.write(data)
+                    self.proc.stdin.flush()
+                    sq += 1
+        except Exception as e:
+            self.error = f"downloading audio piece {sq}: {e}"
+        finally:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
 
     def available(self) -> int:
         return self.total
@@ -190,8 +279,9 @@ def locate(snippet: np.ndarray, region: np.ndarray):
 class LookAhead:
     """Fetch → translate ahead → send timed cues, for one YouTube video."""
 
-    def __init__(self, url, player_t, transcriber, repo, speakers, send, log, filters):
+    def __init__(self, url, player_t, transcriber, repo, speakers, send, log, filters, behind=None):
         self.url = url
+        self.behind = behind     # live: seconds the viewer is behind the live edge (from the player)
         self.tr, self.repo, self.speakers = transcriber, repo, speakers
         self.send, self.log, self.filters = send, log, filters
         self.player = (player_t, time.time(), 1.0, False)   # (t, wall, rate, paused)
@@ -208,11 +298,16 @@ class LookAhead:
         self.state = "starting"
         self.closed = False
         self.last_align = 0.0
+        self.align_fails = 0
+        self.expect = None       # live: (wall time, fetched sample) where we expect the viewer
+        self.trans_start = None  # first fetched sample we translated
         self.task = asyncio.get_running_loop().create_task(self.run())
 
     # ---- inputs from the session -------------------------------------
-    def player_update(self, t, wall, rate=1.0, paused=False, seek=False):
+    def player_update(self, t, wall, rate=1.0, paused=False, seek=False, behind=None):
         self.player = (t, wall, rate, paused)
+        if behind is not None:
+            self.behind = behind
         if seek and self.live:
             self.last_align = 0.0  # re-match the stream after a jump
 
@@ -223,10 +318,14 @@ class LookAhead:
         return t + ((wall or time.time()) - w) * rate
 
     def covers(self, t):
-        """Normal videos: is player time t inside (or just past) what we're translating?"""
-        if self.live or self.offset is None:
+        """Is player time t inside (or just past) what we've fetched / are translating?"""
+        if self.offset is None:
             return True
-        return self.offset - 0.5 <= t <= self.upto() + 20.0
+        if not self.live:
+            return self.offset - 0.5 <= t <= self.upto() + 20.0
+        v = (t - self.offset) * SR  # fetched sample the viewer is at
+        first = max(self.fetcher.base, self.trans_start if self.trans_start is not None else 0)
+        return first - SR <= v <= self.fetcher.available() + 5 * SR
 
     def tab_audio(self, chunk):
         """Tab audio as it plays; used to line up live streams."""
@@ -271,17 +370,28 @@ class LookAhead:
     def align(self):
         """Live: find the fetched sample the tab is playing right now."""
         if not self.tab:
-            return False
+            return None
         wall_end = self.tab[-1][0] - 0.1  # capture → arrival latency
         snip = np.concatenate([c for _, c in self.tab])[-6 * SR:]
         if len(snip) < 5 * SR or np.sqrt(np.mean(snip ** 2)) < 0.005:
-            return False
+            return None  # nothing (audible) playing yet
         avail = self.fetcher.available()
-        lo = max(self.fetcher.base, avail - 150 * SR)
-        region = self.fetcher.get(lo, avail)
+        if self.offset is not None:
+            guess = (self.player_time(wall_end) - self.offset) * SR
+        elif self.expect is not None:
+            guess = self.expect[1] + (wall_end - self.expect[0]) * SR
+        else:
+            guess = None
+        if guess is not None:
+            lo, hi = int(guess - 120 * SR), int(guess + 120 * SR)
+        else:
+            lo, hi = avail - 150 * SR, avail
+        lo, hi = max(self.fetcher.base, lo), min(avail, hi)
+        region = self.fetcher.get(lo, hi)
         idx, score = locate(decimate(snip), decimate(region))
         if idx is None:
-            self.log(f"LOOKAHEAD align failed score={score:.2f}")
+            self.log(f"LOOKAHEAD align failed score={score:.2f} "
+                     f"(searched {(avail - hi) / SR:.0f}-{(avail - lo) / SR:.0f}s behind the fetched edge)")
             return False
         fetched_end = lo + idx * 4
         new_offset = self.player_time(wall_end) - fetched_end / SR
@@ -339,11 +449,30 @@ class LookAhead:
                 self.log(f"LOOKAHEAD resolve failed: {e}")
                 await self.status("failed", f"Couldn't fetch audio: {e}")
                 return
+            live_index, tpl, start_sq = -14, None, None
             if not self.live:
                 self.offset = self.start
-            self.fetcher = Fetcher(stream, self.live, self.start)
-            self.log(f"LOOKAHEAD start live={self.live} from={self.start:.1f}s {self.url}")
-            window = LIVE_WINDOW_S if self.live else WINDOW_S
+            else:
+                try:
+                    seg, head, tpl = await loop.run_in_executor(None, live_info, stream)
+                except Exception as e:
+                    self.log(f"LOOKAHEAD live playlist unreadable ({e}); using the last ~70 s only")
+                    seg, head = 5.0, None
+                if tpl is None or head is None:
+                    tpl = None  # unknown layout: let ffmpeg read the playlist (last ~70 s)
+                elif self.behind is None:
+                    start_sq = max(0, head - 13)  # player didn't say: start ~70 s back
+                else:
+                    viewer_sq = head - self.behind / seg
+                    if viewer_sq < 0:
+                        await self.status("failed", "That's before the stream's audio starts – listening instead")
+                        return
+                    start_sq = max(0, math.floor(viewer_sq - LIVE_LEAD_IN_S / seg))
+                    # Where in the fetched audio we expect the viewer to be (refined by matching).
+                    self.expect = (time.time(), int((viewer_sq - start_sq) * seg * SR))
+            self.fetcher = Fetcher(stream, self.live, self.start, live_index, tpl, start_sq)
+            self.log(f"LOOKAHEAD start live={self.live} from={self.start:.1f}s behind={self.behind} "
+                     f"piece={start_sq} {self.url}")
             last_status = 0.0
             while not self.closed:
                 await asyncio.sleep(0.2)
@@ -353,7 +482,12 @@ class LookAhead:
                     return
                 if self.live and time.time() - self.last_align > (3 if self.offset is None else 30):
                     self.last_align = time.time()
-                    await loop.run_in_executor(None, self.align)
+                    ok = await loop.run_in_executor(None, self.align)
+                    if ok is False and self.offset is None:
+                        self.align_fails += 1
+                        if self.align_fails >= SYNC_GIVE_UP:
+                            await self.status("failed", "Couldn't line up with the stream – listening instead")
+                            return
 
                 avail = f.available()
                 # Don't translate what the viewer has already passed (live start / small jumps).
@@ -363,11 +497,14 @@ class LookAhead:
                         self.pos = self.processed_to = min(viewer - 2 * SR, avail)
                         self.prompt = ""
                 f.consumer_pos = self.pos
-                f.trim(min(self.pos, avail - 180 * SR) if self.live else self.pos - 10 * SR)
+                if self.offset is not None:  # (before that we don't know what the viewer needs)
+                    f.trim(self.pos - (60 if self.live else 10) * SR)
+                # Live, but far behind live: plenty of audio, so use the long windows too.
+                window = LIVE_WINDOW_S if self.live and avail - self.pos < WINDOW_S * SR else WINDOW_S
 
                 if self.live and self.offset is None:
                     pass  # wait until we know where the viewer is
-                elif not self.live and self.ahead() > VOD_AHEAD_MAX_S:
+                elif self.ahead() > VOD_AHEAD_MAX_S:
                     pass  # plenty translated; wait for the viewer
                 elif avail - self.pos >= window * SR or (f.done and avail > self.pos + SR // 2):
                     await self.translate_window(avail, window)
@@ -393,6 +530,8 @@ class LookAhead:
         end = min(avail, self.pos + int(window * SR))
         final = self.fetcher.done and end >= avail
         audio = self.fetcher.get(self.pos, end)
+        if self.trans_start is None:
+            self.trans_start = self.pos
         t0 = time.monotonic()
         segs = await self.tr.segments(audio, self.repo, self.prompt[-200:])
         dt = time.monotonic() - t0
