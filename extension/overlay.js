@@ -325,11 +325,25 @@
   const laActive = () => !!la.id && la.started && la.state !== "failed";
   const send = (msg) => chrome.runtime.sendMessage(msg).catch(() => {});
 
+  // Live: [start, live edge] of what you can rewind through, in video time.
+  // YouTube's progress bar knows the real live point; the <video>'s own
+  // "seekable" range runs about an hour past it, so it's only a fallback.
+  function liveRange(v) {
+    const bar = document.querySelector("#movie_player .ytp-progress-bar");
+    const max = bar && parseFloat(bar.getAttribute("aria-valuemax"));
+    if (Number.isFinite(max) && max > 0) {
+      return [parseFloat(bar.getAttribute("aria-valuemin")) || 0, max];
+    }
+    const n = v.seekable.length;
+    return n ? [v.seekable.start(0), v.seekable.end(n - 1)] : [NaN, NaN];
+  }
+
   // Live: how far behind the live edge you are (null if the player won't say).
   function behindLive(v) {
-    const n = v.seekable.length;
-    const edge = n ? v.seekable.end(n - 1) : NaN;
-    return Number.isFinite(edge) ? Math.max(0, edge - v.currentTime) : null;
+    const bar = document.querySelector("#movie_player .ytp-progress-bar");
+    const edge = bar && parseFloat(bar.getAttribute("aria-valuemax"));
+    // (No progress bar: say nothing rather than guess – the translator then uses video time.)
+    return Number.isFinite(edge) && edge > 0 ? Math.max(0, edge - v.currentTime) : null;
   }
 
   function sendPlayer(v, seek = false) {
@@ -413,8 +427,7 @@
       laRelease();
       // Sit behind live so the translator has audio from your "future".
       if (Date.now() - la.liveSeekAt > 20000 && lead < 4) {
-        const n = v.seekable.length;
-        const start = n ? v.seekable.start(0) : 0, edge = n ? v.seekable.end(n - 1) : NaN;
+        const [start, edge] = liveRange(v);
         if (Number.isFinite(edge) && edge - start < LIVE_DELAY_S + 5) {
           la.state = "failed"; // no rewind on this stream: no look-ahead possible
           send({ type: "lookahead_stop" });

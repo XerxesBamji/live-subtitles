@@ -362,6 +362,8 @@ class LookAhead:
         return bool(f and f.done and not f.error and not self.live and self.pos >= f.available() - SR // 2)
 
     async def status(self, state, msg=""):
+        if state == "failed" and self.state != "failed":
+            self.log(f"LOOKAHEAD failed: {msg}")
         self.state = state
         await self.send({"type": "la_status", "state": state, "message": msg, "live": self.live,
                          "ahead": round(self.ahead(), 1), "from": self.offset, "upto": self.upto(),
@@ -382,8 +384,12 @@ class LookAhead:
             guess = self.expect[1] + (wall_end - self.expect[0]) * SR
         else:
             guess = None
+        if guess is not None and self.align_fails >= 3:
+            guess = None if self.offset is None else guess  # not where we expected: search everything
         if guess is not None:
             lo, hi = int(guess - 120 * SR), int(guess + 120 * SR)
+        elif self.align_fails >= 3:
+            lo, hi = avail - 1800 * SR, avail
         else:
             lo, hi = avail - 150 * SR, avail
         lo, hi = max(self.fetcher.base, lo), min(avail, hi)
@@ -460,13 +466,20 @@ class LookAhead:
                     seg, head = 5.0, None
                 if tpl is None or head is None:
                     tpl = None  # unknown layout: let ffmpeg read the playlist (last ~70 s)
-                elif self.behind is None:
-                    start_sq = max(0, head - 13)  # player didn't say: start ~70 s back
                 else:
-                    viewer_sq = head - self.behind / seg
-                    if viewer_sq < 0:
-                        await self.status("failed", "That's before the stream's audio starts – listening instead")
-                        return
+                    # Where is the viewer, in pieces since the stream started? Prefer what the
+                    # player says about the live edge; else YouTube's video time (seconds since
+                    # the stream started); else assume near live.
+                    edge_s = head * seg
+                    if self.behind is not None and 0 <= self.behind <= edge_s + 60:
+                        viewer_sq = head - self.behind / seg
+                    elif 0 <= self.start <= edge_s + 60:
+                        self.log(f"LOOKAHEAD player's behind-live ({self.behind}) unknown or impossible; using video time")
+                        viewer_sq = self.start / seg
+                    else:
+                        self.log(f"LOOKAHEAD no usable position (behind={self.behind}, t={self.start}); assuming near live")
+                        viewer_sq = head - 5
+                    viewer_sq = min(max(viewer_sq, 0.0), float(head))
                     start_sq = max(0, math.floor(viewer_sq - LIVE_LEAD_IN_S / seg))
                     # Where in the fetched audio we expect the viewer to be (refined by matching).
                     self.expect = (time.time(), int((viewer_sq - start_sq) * seg * SR))
