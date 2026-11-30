@@ -10,11 +10,18 @@
 //      watches live streams ~25 s behind live so it can read ahead.
 //   3. Voice (fallback): anywhere else, captions come from the Whisper
 //      translation of the tab's audio as it plays, coloured by speaker.
+// The "Chrome" setting in the app can force one of these ("mode" from the translator).
 (() => {
-  const VERSION = 10;
+  const VERSION = 12;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
+  // An older copy may still be running in this tab (extension updated without a
+  // page refresh): tell it to shut down so the two don't fight over the subtitles.
+  window.dispatchEvent(new Event("live-subs-replaced"));
   document.querySelectorAll("#live-subs-overlay").forEach((el) => el.remove());
+  let dead = false;
+  const timers = [];
+  const every = (ms, f) => timers.push(setInterval(() => { if (!dead) f(); }, ms));
 
   const MAX_CHARS = 90;          // voice mode: roughly two lines
   const SUB_TIMEOUT_MS = 15000;  // no subtitles for this long -> back to voice
@@ -51,6 +58,7 @@
 
   // ---------------------------------------------------------------- state
   let running = true;
+  let mode = "auto"; // auto | subtitles | lookahead | listen (set in the app)
   // voice mode
   let finalText = "", finalSpeaker = null, prevSpeaker = null;
   let partialText = "", partialSpeaker = null;
@@ -211,6 +219,12 @@
     while (fs && fs.shadowRoot && fs.shadowRoot.fullscreenElement) fs = fs.shadowRoot.fullscreenElement;
     let host = fs ? (fs.shadowRoot || fs) : (document.querySelector("#movie_player") || document.body);
     if (box.parentNode !== host) host.appendChild(box);
+    // Hide boxes from older copies of this script that can't be told to stop.
+    for (const r of allRoots()) {
+      r.querySelectorAll("#live-subs-overlay").forEach((el) => {
+        if (el !== box) el.style.setProperty("display", "none", "important");
+      });
+    }
     if (host === document.body) {
       // Sit near the bottom of the video, wherever it is on the page.
       const v = findVideo();
@@ -279,9 +293,13 @@
   }
 
   // ---------------------------------------------------------------- subtitle polling
-  setInterval(() => {
+  every(120, () => {
     if (!running) return;
     mount();
+    if (mode === "lookahead" || mode === "listen") {
+      if (subMode) setSubMode(false); // on-screen subtitles switched off in the app
+      return;
+    }
     const text = readSubtitle();
     const now = Date.now();
     if (text) lastSubAt = now;
@@ -300,7 +318,7 @@
       }
     }
     if (subMode && now - lastSubAt > SUB_TIMEOUT_MS) setSubMode(false);
-  }, 120);
+  });
 
 
   // ---------------------------------------------------------------- YouTube look-ahead
@@ -311,7 +329,7 @@
   const la = {
     id: null, started: false, state: "off", live: null, from: null, upto: null, done: false, message: "",
     cues: [], held: false, heldAt: 0, override: false, video: null, lastSent: 0, liveSeekAt: 0,
-    shown: null, liveHoldUntil: 0, livePaused: false,
+    shown: null, liveHoldUntil: 0, livePaused: false, retryAt: 0,
     connected: false, // to the translator (look-ahead needs it)
   };
 
@@ -357,11 +375,24 @@
     if (la.video) la.video.play().catch(() => {});
   }
 
+  // Look-ahead gave up: say why. Automatic mode listens instead; look-ahead-only
+  // mode keeps trying every 15 s.
+  function laFailed(reason) {
+    laRelease();
+    la.state = "failed";
+    la.retryAt = mode === "lookahead" ? Date.now() + 15000 : 0;
+    partialText = mode === "lookahead"
+      ? `Look-ahead isn't working: ${reason} – trying again shortly…`
+      : `Couldn't read ahead (${reason}) – listening instead…`;
+    partialSpeaker = null;
+    render();
+  }
+
   function laReset() {
     laRelease();
     Object.assign(la, { id: null, started: false, state: "off", live: null, from: null, upto: null, done: false,
                         message: "", cues: [], override: false, liveSeekAt: 0, shown: null,
-                        liveHoldUntil: 0, livePaused: false });
+                        liveHoldUntil: 0, livePaused: false, retryAt: 0 });
   }
 
   function attachVideo(v) {
@@ -393,9 +424,18 @@
     if (la.cues.length > 3000) la.cues = la.cues.slice(-2000);
   }
 
+  // Look-ahead only mode: say why nothing is happening yet.
+  function laNote(text) {
+    if (mode !== "lookahead" || partialText === text) return;
+    partialText = text;
+    partialSpeaker = null;
+    render(false);
+  }
+
   function laTick() {
     if (!running) return;
-    const id = ytVideoId();
+    const id = mode === "auto" || mode === "lookahead" ? ytVideoId() : null;
+    if (mode === "lookahead" && !ytVideoId()) laNote("Look-ahead only works on YouTube videos");
     if (id !== la.id) {
       if (la.id) send({ type: "lookahead_stop" });
       laReset();
@@ -404,8 +444,8 @@
     const v = findVideo();
     if (!la.id || !v) return;
     attachVideo(v);
-    if (adShowing()) return; // the <video> is playing an ad; its time means nothing to us
-    if (!la.connected) return;
+    if (adShowing()) { laNote("Waiting for the ad to end…"); return; } // ad time means nothing to us
+    if (!la.connected) { laNote("Waiting for the translator…"); return; }
     if (!la.started) {
       la.started = true;
       la.state = "starting";
@@ -413,7 +453,15 @@
       send({ type: "lookahead", url: `https://www.youtube.com/watch?v=${la.id}`, t: v.currentTime, behind: behindLive(v) });
       sendPlayer(v);
     }
-    if (la.state === "failed") return;
+    if (la.state === "failed") {
+      if (la.retryAt && Date.now() >= la.retryAt) { // look-ahead only: try again
+        la.retryAt = 0;
+        la.started = false;
+        la.state = "off";
+        la.liveSeekAt = 0;
+      }
+      return;
+    }
     if (Date.now() - la.lastSent > 1000) sendPlayer(v);
 
     const lead = la.upto == null ? -Infinity : la.upto - v.currentTime;
@@ -426,13 +474,12 @@
       }
       laRelease();
       // Sit behind live so the translator has audio from your "future".
-      if (Date.now() - la.liveSeekAt > 20000 && lead < 4) {
+      // (Only while playing: when paused YouTube's live point stops moving.)
+      if (!v.paused && Date.now() - la.liveSeekAt > 20000 && lead < 4) {
         const [start, edge] = liveRange(v);
         if (Number.isFinite(edge) && edge - start < LIVE_DELAY_S + 5) {
-          la.state = "failed"; // no rewind on this stream: no look-ahead possible
-          send({ type: "lookahead_stop" });
-          partialText = "This stream can't be rewound – listening instead…";
-          render();
+          send({ type: "lookahead_stop" }); // no rewind on this stream: no look-ahead possible
+          laFailed("this stream can't be rewound");
         } else if (Number.isFinite(edge)) {
           if (edge - v.currentTime < LIVE_DELAY_S - 10) {
             la.liveSeekAt = Date.now();
@@ -490,14 +537,21 @@
     box.style.visibility = text ? "visible" : "hidden";
   }
 
-  setInterval(() => {
+  every(80, () => {
     laTick();
     if (running && laActive() && !subMode) render();
-  }, 80);
+  });
 
   // ---------------------------------------------------------------- messages
+  window.addEventListener("live-subs-replaced", () => {
+    dead = true;
+    timers.forEach(clearInterval);
+    clearTimeout(hideTimer);
+    box.remove();
+  }, { once: true });
+
   chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type !== "caption") return;
+    if (dead || msg.type !== "caption") return;
     switch (msg.kind) {
       case "started":
         running = true;
@@ -519,17 +573,30 @@
         return;
       case "la_status":
         if (!la.started || la.state === "failed") return;
-        Object.assign(la, { state: msg.state, live: msg.live, from: msg.from, upto: msg.upto, done: msg.done, message: msg.message || "" });
+        // (A restart briefly reports live as unknown: keep what we know, or we'd pause the video.)
+        Object.assign(la, { state: msg.state, live: msg.live ?? la.live, from: msg.from, upto: msg.upto,
+                            done: msg.done, message: msg.message || "" });
         if (msg.state === "failed") {
-          laRelease();
-          partialText = "Couldn't read ahead – listening instead…";
-          partialSpeaker = null;
-          break;
+          laFailed((msg.message || "unknown problem").replace(/ – listening instead$/, ""));
+          return;
         }
         return;
-      case "translation":
-        if (msg.id !== pendingId) return; // stale: the subtitle already changed
-        subEnglish = msg.text;
+      case "mode":
+        // Sent by the translator whenever we connect (and when the setting changes),
+        // so it also tells us we're connected: (re)start look-ahead.
+        la.connected = true;
+        if (msg.mode === mode || !msg.mode) {
+          if (la.started && la.state !== "failed") return;
+          la.started = false;
+          la.state = "off";
+          return;
+        }
+        mode = msg.mode;
+        if (!["auto", "subtitles", "lookahead", "listen"].includes(mode)) mode = "auto";
+        if (la.id) send({ type: "lookahead_stop" });
+        laReset();
+        if (mode === "lookahead" || mode === "listen") setSubMode(false);
+        finalText = partialText = "";
         break;
       case "partial":
         if (subMode || laActive()) return;

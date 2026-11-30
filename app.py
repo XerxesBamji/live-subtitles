@@ -5,6 +5,7 @@ Live Subtitles – a small control window for the live Spanish -> English transl
 Runs live_server.py in the background and lets you:
   • see whether it's ready / translating, plus the latest translated line
   • switch model (Small / Medium / Large)
+  • choose how Chrome gets subtitles (automatic / on-screen subtitles / look-ahead / listening)
   • restart it, open its log, start the app at login, quit
 
 Closing the window keeps the translator running; click the Dock icon (or the
@@ -47,6 +48,25 @@ AGENT_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{AGENT_LABEL}.plist")
 SHOW_NOTIFICATION = "com.livesubtitles.show"
 
 MODELS = [("small", "Small – fastest"), ("medium", "Medium – balanced"), ("large", "Large – most accurate")]
+
+# How the Chrome extension gets subtitles. Read live by the translator (no restart needed).
+MODE_PATH = os.path.join(HERE, ".chrome_mode")
+CHROME_MODES = [
+    ("auto", "Automatic – best available"),
+    ("subtitles", "On-screen subtitles only"),
+    ("lookahead", "Look-ahead only (YouTube)"),
+    ("listen", "Listening only"),
+]
+
+
+def load_chrome_mode() -> str:
+    try:
+        m = open(MODE_PATH).read().strip()
+        if m in dict(CHROME_MODES):
+            return m
+    except OSError:
+        pass
+    return "auto"
 
 GREEN = NSColor.systemGreenColor()
 RED = NSColor.systemRedColor()
@@ -121,7 +141,7 @@ class Controller(NSObject):
         NSApp.setMainMenu_(bar)
 
     def build_window(self):
-        W, H = 400, 430
+        W, H = 400, 470
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, W, H),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable,
@@ -167,6 +187,14 @@ class Controller(NSObject):
         sep2 = NSBox.alloc().initWithFrame_(NSMakeRect(16, H - 300, W - 32, 1))
         sep2.setBoxType_(2)
         v.addSubview_(sep2)
+
+        v.addSubview_(label("Chrome", NSMakeRect(20, 138, 60, 20)))
+        self.mode_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 132, 220, 28), False)
+        self.mode_popup.addItemsWithTitles_([t for _, t in CHROME_MODES])
+        self.mode_popup.selectItemAtIndex_([m for m, _ in CHROME_MODES].index(load_chrome_mode()))
+        self.mode_popup.setTarget_(self)
+        self.mode_popup.setAction_("chromeModeChanged:")
+        v.addSubview_(self.mode_popup)
 
         v.addSubview_(label("Model", NSMakeRect(20, 98, 60, 20)))
         self.popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 92, 220, 28), False)
@@ -267,6 +295,10 @@ class Controller(NSObject):
             self.model = model
             open(PREFS_PATH, "w").write(model)
             self.restart_(None)
+
+    def chromeModeChanged_(self, sender):
+        # The translator picks this up within a second and tells the extension.
+        open(MODE_PATH, "w").write(CHROME_MODES[sender.indexOfSelectedItem()][0])
 
     def restart_(self, _):
         self.stop_server()

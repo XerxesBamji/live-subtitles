@@ -82,6 +82,10 @@ def live_info(stream: str):
     head = int(first_sq.group(1)) + count - 1 if first_sq and count else None
     url = next((l for l in text.splitlines() if l.startswith("http")), "")
     tpl = re.sub(r"/sq/\d+/", "/sq/{sq}/", url, count=1) if "/sq/" in url else None
+    if tpl:
+        # Drop the per-piece version tag (e.g. goap/lmt=24): it changes partway through
+        # some streams, and pieces are served fine without it.
+        tpl = re.sub(r"/goap/[^/]+/", "/", tpl)
     return seg, head, tpl
 
 
@@ -141,11 +145,12 @@ class Fetcher:
     old audio has been trimmed away."""
 
     def __init__(self, stream: str, live: bool, start_s: float = 0.0, live_index: int = -14,
-                 seg_tpl: str = None, start_sq: int = None):
+                 seg_tpl: str = None, start_sq: int = None, head_sq: int = None):
         self.live = live
         self.start_s = start_s
         self.live_index = live_index
         self.seg_tpl, self.start_sq = seg_tpl, start_sq  # live: download numbered pieces ourselves
+        self.head_sq = head_sq  # newest piece when we started (anything before it must exist)
         self.chunks, self.total, self.base = [], 0, 0
         self.lock = threading.Lock()
         self.done = False
@@ -195,7 +200,7 @@ class Fetcher:
         """Live: download pieces start_sq, start_sq+1, … (6 at a time) into ffmpeg,
         then keep up with the live edge, waiting for each new piece."""
         sq, pending = self.start_sq, {}
-        at_edge = False
+        at_edge, missing = False, 0
         try:
             with ThreadPoolExecutor(6) as pool:
                 while not self.stopped:
@@ -206,6 +211,13 @@ class Fetcher:
                         if n not in pending:
                             pending[n] = pool.submit(fetch_segment, self.seg_tpl, n)
                     data = pending.pop(sq).result()
+                    if data is None and self.head_sq is not None and sq < self.head_sq - 1:
+                        missing += 1          # should exist: not "waiting for live"
+                        if missing >= 3:
+                            raise RuntimeError("YouTube won't serve this part of the stream")
+                        time.sleep(1.0)
+                        continue
+                    missing = 0
                     if data is None:          # not published yet: we're at live
                         for f in pending.values():
                             f.cancel()
@@ -483,7 +495,8 @@ class LookAhead:
                     start_sq = max(0, math.floor(viewer_sq - LIVE_LEAD_IN_S / seg))
                     # Where in the fetched audio we expect the viewer to be (refined by matching).
                     self.expect = (time.time(), int((viewer_sq - start_sq) * seg * SR))
-            self.fetcher = Fetcher(stream, self.live, self.start, live_index, tpl, start_sq)
+            self.fetcher = Fetcher(stream, self.live, self.start, live_index, tpl, start_sq,
+                                   head if self.live else None)
             self.log(f"LOOKAHEAD start live={self.live} from={self.start:.1f}s behind={self.behind} "
                      f"piece={start_sq} {self.url}")
             last_status = 0.0
@@ -499,7 +512,7 @@ class LookAhead:
                     if ok is False and self.offset is None:
                         self.align_fails += 1
                         if self.align_fails >= SYNC_GIVE_UP:
-                            await self.status("failed", "Couldn't line up with the stream – listening instead")
+                            await self.status("failed", "couldn't line up with the stream")
                             return
 
                 avail = f.available()

@@ -27,11 +27,8 @@ function connect() {
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.type === "cues" || m.type === "la_status") {
-      chrome.runtime.sendMessage({ ...m, type: "caption", kind: m.type, tabId });
-    } else {
-      caption(m.type, m.text, m.speaker, m.id);
-    }
+    // Pass every field through (cues, la_status, mode, … each carry their own).
+    chrome.runtime.sendMessage({ ...m, type: "caption", kind: m.type, tabId });
   };
   ws.onclose = () => {
     caption("disconnected");

@@ -100,6 +100,11 @@ If YouTube on-screen subtitles (CC) are on, those are translated instead.
 
 ## 4. Settings in the app window
 
+- **Chrome:** how the extension gets subtitles. It changes straight away, with no restart:
+  - *Automatic – best available:* uses on-screen subtitles if there are any, otherwise YouTube look-ahead, otherwise listening
+  - *On-screen subtitles only:* only translates subtitles shown on the page
+  - *Look-ahead only (YouTube):* never switches to listening. If look-ahead can't start, it says why and tries again
+  - *Listening only:* always translates the tab's audio as it plays
 - **Model:**
   - *Small:* fastest, rougher translation
   - *Medium:* balanced (recommended)

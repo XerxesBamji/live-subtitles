@@ -148,6 +148,28 @@ def good_segment(seg) -> bool:
 
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.log")
 
+# Chrome mode, chosen in the app window (written to this file; checked every second):
+#   auto      – on-screen subtitles if there are any, else YouTube look-ahead, else listening
+#   subtitles – only translate on-screen subtitles
+#   lookahead – only YouTube look-ahead (never falls back to listening)
+#   listen    – only listen to the tab's audio
+MODE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chrome_mode")
+CHROME_MODES = ("auto", "subtitles", "lookahead", "listen")
+MODE_STATUS = {
+    "auto": "Listening…",
+    "subtitles": "Waiting for on-screen subtitles…",
+    "lookahead": None,  # the extension explains what it's waiting for
+    "listen": "Listening…",
+}
+
+
+def read_mode() -> str:
+    try:
+        m = open(MODE_PATH).read().strip()
+        return m if m in CHROME_MODES else "auto"
+    except OSError:
+        return "auto"
+
 
 def log(msg: str):
     with open(LOG_PATH, "a") as f:
@@ -495,6 +517,9 @@ async def main():
                 s.heard_speech = False
             print(f"Audio listening {'paused – using on-screen subtitles' if s.paused else 'resumed'}.", flush=True)
         elif kind == "lookahead":
+            log(f"LOOKAHEAD requested {msg.get('url')} t={msg.get('t')} behind={msg.get('behind')} mode={mode[0]}")
+            if mode[0] not in ("auto", "lookahead"):
+                return
             start_lookahead(s, msg.get("url", ""), float(msg.get("t") or 0), msg.get("behind"))
         elif kind == "lookahead_stop":
             stop_lookahead(s)
@@ -534,19 +559,47 @@ async def main():
             s.la.stop()
             s.la = None
 
+    mode = [read_mode()]
+    sessions = set()
+
+    async def send_mode(s):
+        try:
+            await s.ws.send(json.dumps({"type": "mode", "mode": mode[0]}))
+            if MODE_STATUS[mode[0]] and (mode[0] != "auto" or s.la is None):
+                await s.send("status", MODE_STATUS[mode[0]])
+        except websockets.ConnectionClosed:
+            pass
+
+    async def watch_mode():
+        while True:
+            await asyncio.sleep(1.0)
+            m = read_mode()
+            if m == mode[0]:
+                continue
+            mode[0] = m
+            print(f"Chrome mode: {m}", flush=True)
+            for s in list(sessions):
+                if m in ("subtitles", "listen"):
+                    stop_lookahead(s)
+                s.buf = np.zeros(0, np.float32)
+                s.heard_speech = False
+                await send_mode(s)
+    asyncio.get_running_loop().create_task(watch_mode())
+
     async def handler(ws):
         print("Browser connected.", flush=True)
-        open(LOG_PATH, "w").write(f"model={args.model} max_chunk={args.max_chunk} pause={args.pause}\n")
+        open(LOG_PATH, "w").write(f"model={args.model} max_chunk={args.max_chunk} pause={args.pause} mode={mode[0]}\n")
         s = Session(ws, tr, args, speakers)
+        sessions.add(s)
         task = asyncio.create_task(s.loop())
         try:
-            await s.send("status", "Listening…")
+            await send_mode(s)
             async for msg in ws:
                 if isinstance(msg, bytes):
                     chunk = np.frombuffer(msg, dtype=np.float32)
                     if s.la is not None and not s.la.failed:
                         s.la.tab_audio(chunk)  # look-ahead has it covered; voice mode rests
-                    else:
+                    elif mode[0] in ("auto", "listen"):
                         s.feed(chunk)
                 else:
                     await handle_control(s, json.loads(msg))
@@ -554,6 +607,7 @@ async def main():
             pass
         finally:
             s.closed = True
+            sessions.discard(s)
             stop_lookahead(s)
             task.cancel()
             print("Browser disconnected.", flush=True)
