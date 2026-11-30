@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Live English Subtitles (local Whisper)",
-  "version": "1.1",
-  "description": "Translates on-screen Spanish subtitles instantly, or the tab's speech when there are none, using a local translator, and overlays English subtitles.",
+  "version": "1.2",
+  "description": "Translates on-screen Spanish subtitles instantly, reads YouTube audio ahead for perfectly timed subtitles, or translates the tab’s speech, all locally.",
   "permissions": ["tabCapture", "offscreen", "scripting", "activeTab", "storage"],
   "background": { "service_worker": "background.js" },
   "action": { "default_title": "Start / stop live English subtitles" },

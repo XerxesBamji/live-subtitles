@@ -1,6 +1,7 @@
 mlx
 mlx-whisper
 numpy
+scipy
 websockets
 webrtcvad-wheels
 torch
@@ -15,5 +16,6 @@ pyobjc-framework-Quartz
 pyobjc-framework-CoreMedia
 pyobjc-framework-ScreenCaptureKit
 yt-dlp
+imageio-ffmpeg
 # resemblyzer is installed separately with --no-deps (see setup.sh): it asks for
 # the original webrtcvad, which needs a compiler; webrtcvad-wheels replaces it.

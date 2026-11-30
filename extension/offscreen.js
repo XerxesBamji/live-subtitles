@@ -21,10 +21,17 @@ function sendJSON(obj) {
 function connect() {
   ws = new WebSocket(SERVER);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => sendJSON({ type: "pause", paused: audioPaused });
+  ws.onopen = () => {
+    sendJSON({ type: "pause", paused: audioPaused });
+    caption("connected"); // the overlay (re)starts look-ahead for its video
+  };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    caption(m.type, m.text, m.speaker, m.id);
+    if (m.type === "cues" || m.type === "la_status") {
+      chrome.runtime.sendMessage({ ...m, type: "caption", kind: m.type, tabId });
+    } else {
+      caption(m.type, m.text, m.speaker, m.id);
+    }
   };
   ws.onclose = () => {
     caption("status", "Translator not running — open the Live Subtitles app (retrying…)");
@@ -37,6 +44,9 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (!sender.tab || sender.tab.id !== tabId) return;
   if (msg.type === "translate") {
     sendJSON({ type: "translate", id: msg.id, text: msg.text });
+  } else if (msg.type === "lookahead" || msg.type === "lookahead_stop" || msg.type === "player") {
+    const { type, url, t, rate, paused, seek } = msg;
+    sendJSON({ type, url, t, rate, paused, seek });
   } else if (msg.type === "audio_pause") {
     audioPaused = !!msg.paused;
     sendJSON({ type: "pause", paused: audioPaused });

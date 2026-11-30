@@ -4,10 +4,14 @@
 //   1. On-screen subtitles (Disney+, Netflix, Prime, Max, YouTube CC, native <track>s):
 //      the page's own Spanish subtitle text is translated instantly and shown in
 //      place of the original, in sync with it. Audio listening is paused meanwhile.
-//   2. Voice (fallback): if the page has no subtitles, captions come from the
-//      Whisper translation of the tab's audio, coloured by speaker.
+//   2. YouTube look-ahead: the translator fetches the video's audio itself and
+//      translates it ahead of you, so each line appears exactly when it's spoken.
+//      It pauses for a few seconds at the start to build a head start, and
+//      watches live streams ~25 s behind live so it can read ahead.
+//   3. Voice (fallback): anywhere else, captions come from the Whisper
+//      translation of the tab's audio as it plays, coloured by speaker.
 (() => {
-  const VERSION = 8;
+  const VERSION = 9;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
   document.querySelectorAll("#live-subs-overlay").forEach((el) => el.remove());
@@ -238,6 +242,7 @@
   function render(resetTimer = true) {
     if (!running) { box.style.visibility = "hidden"; return; }
     if (subMode) {
+      la.shown = null;
       const text = SHOW_SPANISH && subEnglish ? `${subEnglish}\n(${subSpanish})` : subEnglish;
       box.textContent = text;
       box.style.color = COLORS[0];
@@ -245,6 +250,8 @@
       box.style.visibility = text ? "visible" : "hidden";
       return; // timing follows the original subtitles, no timer needed
     }
+    if (laActive()) { renderLookahead(); return; }
+    la.shown = null; // the box now shows something else; redraw cues when they return
     const isPartial = !!partialText;
     let text = tail(isPartial ? partialText : finalText);
     const spk = isPartial ? partialSpeaker : finalSpeaker;
@@ -258,7 +265,7 @@
     hideTimer = setTimeout(() => {
       finalText = partialText = "";
       prevSpeaker = null;
-      if (!subMode) box.style.visibility = "hidden";
+      if (!subMode && !laActive()) box.style.visibility = "hidden";
     }, 4000);
   }
 
@@ -267,6 +274,7 @@
     subMode = on;
     chrome.runtime.sendMessage({ type: "audio_pause", paused: on }).catch(() => {});
     if (!on) { subEnglish = ""; restoreOriginals(); }
+    if (on) laRelease();
     render();
   }
 
@@ -294,29 +302,217 @@
     if (subMode && now - lastSubAt > SUB_TIMEOUT_MS) setSubMode(false);
   }, 120);
 
+
+  // ---------------------------------------------------------------- YouTube look-ahead
+  const IS_YOUTUBE = /(^|\.)youtube\.com$/.test(location.hostname);
+  const HOLD_BELOW_S = 1.0;  // pause the video if subtitles are less than this far ahead…
+  const RESUME_AT_S = 8.0;   // …and play again once they're this far ahead
+  const LIVE_DELAY_S = 25;   // live streams: watch this far behind live
+  const la = {
+    id: null, started: false, state: "off", live: null, from: null, upto: null, done: false, message: "",
+    cues: [], held: false, heldAt: 0, override: false, video: null, lastSent: 0, liveSeekAt: 0,
+    shown: null, liveHoldUntil: 0, livePaused: false,
+  };
+
+  function ytVideoId() {
+    if (!IS_YOUTUBE) return null;
+    if (location.pathname === "/watch") return new URLSearchParams(location.search).get("v");
+    const m = location.pathname.match(/^\/live\/([\w-]{11})/);
+    return m ? m[1] : null;
+  }
+  const adShowing = () => !!document.querySelector("#movie_player.ad-showing");
+  const laActive = () => !!la.id && la.started && la.state !== "failed";
+  const send = (msg) => chrome.runtime.sendMessage(msg).catch(() => {});
+
+  function sendPlayer(v, seek = false) {
+    send({ type: "player", t: v.currentTime, rate: v.playbackRate, paused: v.paused, seek });
+    la.lastSent = Date.now();
+  }
+
+  function laRelease() {
+    if (!la.held) return;
+    la.held = false; // before play(), so our own play isn't taken for the user's
+    if (la.video) la.video.play().catch(() => {});
+  }
+
+  function laReset() {
+    laRelease();
+    Object.assign(la, { id: null, started: false, state: "off", live: null, from: null, upto: null, done: false,
+                        message: "", cues: [], override: false, liveSeekAt: 0, shown: null,
+                        liveHoldUntil: 0, livePaused: false });
+  }
+
+  function attachVideo(v) {
+    if (la.video === v) return;
+    la.video = v;
+    v.addEventListener("seeked", () => {
+      if (!laActive() || adShowing()) return;
+      la.override = false; // a jump gets its own head start
+      const t = v.currentTime;
+      if (!la.live && (la.upto == null || t > la.upto || t < la.from)) la.upto = null; // hold right away
+      sendPlayer(v, true);
+    });
+    for (const ev of ["play", "pause", "ratechange"]) {
+      v.addEventListener(ev, () => { if (laActive() && !adShowing()) sendPlayer(v); });
+    }
+    v.addEventListener("play", () => {
+      // You pressed play while we were building a head start: you're the boss.
+      // (Ignore YouTube's own autoplay right after we paused.)
+      if (la.held && Date.now() - la.heldAt > 1500) { la.held = false; la.override = true; }
+    });
+  }
+
+  function addCues(cues) {
+    if (!cues || !cues.length) return;
+    const lo = Math.min(...cues.map((c) => c.start));
+    const hi = Math.max(...cues.map((c) => c.end));
+    la.cues = la.cues.filter((c) => c.end <= lo || c.start >= hi).concat(cues);
+    la.cues.sort((a, b) => a.start - b.start);
+    if (la.cues.length > 3000) la.cues = la.cues.slice(-2000);
+  }
+
+  function laTick() {
+    if (!running) return;
+    const id = ytVideoId();
+    if (id !== la.id) {
+      if (la.id) send({ type: "lookahead_stop" });
+      laReset();
+      la.id = id;
+    }
+    const v = findVideo();
+    if (!la.id || !v) return;
+    attachVideo(v);
+    if (adShowing()) return; // the <video> is playing an ad; its time means nothing to us
+    if (!la.started) {
+      la.started = true;
+      la.state = "starting";
+      la.message = "Fetching audio from YouTube…";
+      send({ type: "lookahead", url: `https://www.youtube.com/watch?v=${la.id}`, t: v.currentTime });
+      sendPlayer(v);
+    }
+    if (la.state === "failed") return;
+    if (Date.now() - la.lastSent > 1000) sendPlayer(v);
+
+    const lead = la.upto == null ? -Infinity : la.upto - v.currentTime;
+    if (la.live) {
+      if (la.liveHoldUntil) {
+        // Falling behind live by pausing (when the player won't tell us where live is).
+        if (!la.held || Date.now() >= la.liveHoldUntil) { la.liveHoldUntil = 0; laRelease(); }
+        else if (!v.paused) v.pause();
+        return;
+      }
+      laRelease();
+      // Sit behind live so the translator has audio from your "future".
+      if (Date.now() - la.liveSeekAt > 20000 && lead < 4) {
+        const n = v.seekable.length;
+        const start = n ? v.seekable.start(0) : 0, edge = n ? v.seekable.end(n - 1) : NaN;
+        if (Number.isFinite(edge) && edge - start < LIVE_DELAY_S + 5) {
+          la.state = "failed"; // no rewind on this stream: no look-ahead possible
+          send({ type: "lookahead_stop" });
+          partialText = "This stream can't be rewound – listening instead…";
+          render();
+        } else if (Number.isFinite(edge)) {
+          if (edge - v.currentTime < LIVE_DELAY_S - 10) {
+            la.liveSeekAt = Date.now();
+            v.currentTime = edge - LIVE_DELAY_S;
+          }
+        } else if (!la.livePaused) {
+          la.livePaused = true;
+          la.liveSeekAt = Date.now();
+          la.held = true;
+          la.heldAt = Date.now();
+          la.liveHoldUntil = Date.now() + (LIVE_DELAY_S - 5) * 1000;
+          v.pause();
+        }
+      }
+      return;
+    }
+    // Normal video (or not known yet): pause briefly to build a head start.
+    if (la.held) {
+      if (la.done || lead >= RESUME_AT_S || subMode) laRelease();
+      else if (!v.paused) v.pause();
+    } else if (!la.override && !la.done && !subMode && !v.paused && lead < HOLD_BELOW_S) {
+      la.held = true;
+      la.heldAt = Date.now();
+      v.pause();
+    }
+  }
+
+  function renderLookahead() {
+    const v = la.video;
+    let text = "", color = COLORS[0], opacity = "1";
+    if (v && !adShowing()) {
+      const t = v.currentTime;
+      let i = -1;
+      for (let k = 0; k < la.cues.length && la.cues[k].start <= t + 0.05; k++) i = k;
+      const c = i >= 0 ? la.cues[i] : null;
+      if (c && t < Math.max(c.end + 0.4, c.start + 1.2)) {
+        const p = la.cues[i - 1];
+        const newSpeaker = p && p.speaker != null && c.speaker != null && p.speaker !== c.speaker && c.start - p.end < 2;
+        text = (newSpeaker ? "– " : "") + c.text;
+        color = colorFor(c.speaker);
+      } else if (la.held || la.liveHoldUntil || la.state === "starting" || la.state === "syncing") {
+        const lead = la.upto == null ? 0 : Math.max(0, la.upto - t);
+        text = la.liveHoldUntil
+          ? `Falling behind live to read ahead… ${Math.ceil((la.liveHoldUntil - Date.now()) / 1000)}s`
+          : la.held ? `Translating ahead… ${Math.min(RESUME_AT_S, lead).toFixed(0)}/${RESUME_AT_S}s` : la.message;
+        opacity = "0.75";
+      }
+    }
+    const key = text + color + opacity;
+    if (key === la.shown) return;
+    la.shown = key;
+    box.textContent = text;
+    box.style.color = color;
+    box.style.opacity = opacity;
+    box.style.visibility = text ? "visible" : "hidden";
+  }
+
+  setInterval(() => {
+    laTick();
+    if (running && laActive() && !subMode) render();
+  }, 80);
+
   // ---------------------------------------------------------------- messages
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type !== "caption") return;
     switch (msg.kind) {
       case "started":
         running = true;
+        laReset();
         break;
+      case "connected": // (re)connected to the translator: start look-ahead afresh
+        if (la.started) { la.started = false; la.state = "off"; }
+        return;
+      case "cues":
+        addCues(msg.cues);
+        return;
+      case "la_status":
+        if (!la.started || la.state === "failed") return;
+        Object.assign(la, { state: msg.state, live: msg.live, from: msg.from, upto: msg.upto, done: msg.done, message: msg.message || "" });
+        if (msg.state === "failed") {
+          laRelease();
+          partialText = "Couldn't read ahead – listening instead…";
+          partialSpeaker = null;
+          break;
+        }
+        return;
       case "translation":
         if (msg.id !== pendingId) return; // stale: the subtitle already changed
         subEnglish = msg.text;
         break;
       case "partial":
-        if (subMode) return;
+        if (subMode || laActive()) return;
         partialText = msg.text;
         partialSpeaker = msg.speaker ?? finalSpeaker;
         break;
       case "status":
-        if (subMode) return;
+        if (subMode || laActive()) return;
         partialText = msg.text;
         partialSpeaker = null;
         break;
       case "final":
-        if (subMode) return;
+        if (subMode || laActive()) return;
         partialText = "";
         if (!msg.text) { render(false); return; }
         prevSpeaker = finalText ? finalSpeaker : null;
@@ -329,6 +525,7 @@
         finalSpeaker = prevSpeaker = partialSpeaker = null;
         subMode = false;
         restoreOriginals();
+        laReset();
         break;
     }
     render();

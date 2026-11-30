@@ -5,7 +5,8 @@ Silicon chip, with nothing uploaded anywhere.
 
 - **Automatic mode switching (Chrome):**
   1. **Instant subtitle translation (~0.1s):** if the video has Spanish subtitles turned on (Disney+, Netflix, Prime Video, Max, YouTube CC, or standard HTML5 `<track>`s), the extension reads them—including inside Disney+'s closed Shadow DOM—hides the Spanish text, translates it locally with MarianMT (`Helsinki-NLP/opus-mt-es-en`), and shows the English subtitle in exact sync. Audio listening pauses automatically while subtitles are active.
-  2. **Voice listening fallback (Whisper):** when there are no subtitles on screen (like live YouTube streams), it automatically listens to the Spanish audio and translates what people say, colouring each speaker's lines.
+  2. **YouTube look-ahead (perfectly timed):** on YouTube without subtitles, the translator fetches the video's audio itself and translates it *ahead* of where you're watching with the Large model. Each line appears exactly when the person starts speaking. See [YouTube look-ahead](#youtube-look-ahead).
+  3. **Voice listening fallback (Whisper):** anywhere else with no subtitles on screen, it listens to the Spanish audio as it plays and translates what people say, colouring each speaker's lines. Lines arrive a moment after they're spoken.
 - **Safari or any other app:** captures the app's audio and shows subtitles in a floating bar above everything.
 
 > Requires an **Apple Silicon Mac** (M1/M2/M3/M4).
@@ -74,12 +75,35 @@ Each time:
 
 The floating bar also shows over fullscreen video.
 
+## YouTube look-ahead
+
+On a YouTube video, after you click the extension button:
+
+- **Normal videos:** the video pauses for a few seconds while it shows
+  *Translating ahead… 0/8s*, then plays on its own. From then on the
+  translator stays a minute or more ahead. Jumping somewhere new pauses
+  briefly again. Press play yourself at any time to skip the wait.
+- **Live streams:** the video jumps back to about 25 seconds behind live,
+  so the translator can read ahead of you. You'll see *Lining up with the
+  stream…* for a few seconds, then timed subtitles.
+- **Live streams that can't be rewound:** it says so and uses voice
+  listening instead.
+
+It needs the internet to fetch the audio from YouTube (with
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), which `setup.sh` installs and the
+translator updates each time it starts). The audio is only kept in memory and
+only used for your own viewing, but fetching it this way isn't allowed by
+YouTube's terms.
+
+If YouTube on-screen subtitles (CC) are on, those are translated instead.
+
 ## 4. Settings in the app window
 
 - **Model:**
   - *Small:* fastest, rougher translation
   - *Medium:* balanced (recommended)
   - *Large:* most accurate, about 2× slower
+  - YouTube look-ahead always uses Large (it has time to), whatever you choose here
 - **Open at login:** starts the app automatically when you log in.
 - **Restart / Open Log:** use these if something seems stuck.
 
@@ -108,6 +132,8 @@ Then reopen the app. If the Chrome extension changed:
 | "Port in use" | Something else is running the translator (e.g. `./live.sh` in Terminal). Close it, then press **Restart** |
 | Two people get the same colour, or one person switches colours | Voices that sound alike can merge. Adjust `--speaker-threshold` in `live_server.py` (default 0.72; higher means more speakers are told apart) |
 | Moved the project folder | Run `./build_app.sh` again |
+| YouTube shows *Couldn't read ahead – listening instead* | YouTube changed something and yt-dlp needs an update: press **Restart** in the app (it updates yt-dlp on start). Details are in `live.log` (lines starting `LOOKAHEAD`) |
+| YouTube video keeps pausing at the start | That's the head start being built (a few seconds). Press play to skip it |
 
 **Logs (in the project folder):**
 - `server_output.log`: what the translator heard and translated
@@ -119,7 +145,8 @@ Then reopen the app. If the Chrome extension changed:
 ## How it works
 
 ```
-Chrome tab audio ─(extension)─┐
+YouTube video (look-ahead) ─(yt-dlp, ahead of you)─┐
+Chrome tab audio ─(extension)─┐                    │
                               ├─► live_server.py (Whisper + speaker detection) ─► English captions
 Safari / app audio ─(app)─────┘         on localhost:8765                          │
                                                                                    ├─► overlay on the video (Chrome)
@@ -132,6 +159,8 @@ Safari / app audio ─(app)─────┘         on localhost:8765         
 |---|---|
 | `app.py` | The desktop app (control window, Dock icon). Starts the translator |
 | `live_server.py` | The translator: Whisper translation, pause detection, speaker colours |
+| `lookahead.py` | YouTube look-ahead: fetches the audio ahead, translates it, lines live streams up with what you're watching |
+| `bin/yt-dlp` | YouTube downloader used by look-ahead (installed by `setup.sh`, not in git) |
 | `desktop_capture.py` | Safari/app audio capture and the floating subtitle bar |
 | `extension/` | Chrome extension: tab audio capture and the overlay on the video |
 | `setup.sh` | One-command install on a new Mac |

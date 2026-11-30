@@ -11,6 +11,13 @@ Messages sent to the extension (JSON):
   {"type": "partial", "text": "..."}   # in-progress guess for the current sentence
   {"type": "final",   "text": "..."}   # settled line
   {"type": "status",  "text": "..."}
+  {"type": "translation", "id": ..., "text": "..."}   # on-screen subtitle, translated
+  {"type": "cues", "cues": [{"start", "end", "text", "speaker"}]}   # look-ahead, in video time
+  {"type": "la_status", "state": ..., "live": ..., "upto": ..., "done": ...}
+
+YouTube look-ahead: for YouTube videos the extension sends the video URL and
+player position, and lookahead.py fetches the audio itself and translates it
+ahead of the viewer, so subtitles appear exactly when people speak.
 
 Usage:
   ./live.sh                    # default: medium (~0.8s per line on an M4)
@@ -24,12 +31,30 @@ import difflib
 import os
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import websockets
 import mlx_whisper
+from mlx_whisper.load_models import load_model
+
+from lookahead import LookAhead, ensure_ytdlp
+
+# mlx_whisper only keeps one model in memory; keep each one we use loaded so
+# voice mode (fast model) and look-ahead (best model) don't reload every call.
+_MODELS = {}
+
+
+def _get_model(cls, model_path, dtype):
+    key = (model_path, dtype)
+    if key not in _MODELS:
+        _MODELS[key] = load_model(model_path, dtype=dtype)
+    return _MODELS[key]
+
+
+sys.modules["mlx_whisper.transcribe"].ModelHolder.get_model = classmethod(_get_model)
 
 try:
     from resemblyzer import VoiceEncoder  # voiceprints for telling speakers apart
@@ -93,6 +118,32 @@ class Transcriber:
     async def __call__(self, audio: np.ndarray, prompt: str = None) -> str:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, self._run, audio, prompt)
+
+    def _segments(self, audio, repo, prompt):
+        result = mlx_whisper.transcribe(
+            audio,
+            path_or_hf_repo=repo,
+            language="es",
+            task="translate",
+            temperature=(0.0, 0.2, 0.4),   # retry if the output looks like a loop
+            condition_on_previous_text=False,
+            initial_prompt=prompt or None,
+            verbose=None,
+        )
+        return result["segments"]
+
+    async def segments(self, audio: np.ndarray, repo: str, prompt: str = None):
+        """Timestamped segments for a long window (look-ahead mode)."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.executor, self._segments, audio, repo, prompt)
+
+
+def good_segment(seg) -> bool:
+    if seg.get("no_speech_prob", 0) > 0.6 and seg.get("avg_logprob", 0) < -1.0:
+        return False
+    if seg.get("compression_ratio", 0) > 2.4:
+        return False
+    return not BANNED.search(seg["text"])
 
 
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.log")
@@ -238,6 +289,7 @@ class Session:
         self.vad_rem = np.zeros(0, np.float32)
         self.closed = False
         self.paused = False         # True while the page shows its own subtitles
+        self.la = None              # LookAhead, while translating a YouTube video ahead
 
     def _is_speech(self, frame: np.ndarray) -> bool:
         rms = float(np.sqrt(np.mean(frame ** 2)))
@@ -380,6 +432,8 @@ async def main():
     p.add_argument("--speaker-threshold", type=float, default=0.72,
                    help="voice similarity needed to count as the same person (0-1)")
     p.add_argument("--max-speakers", type=int, default=6)
+    p.add_argument("--lookahead-model", choices=MODELS, default="large",
+                   help="model for YouTube look-ahead subtitles (has time to use the best one)")
     p.add_argument("--no-text-translation", dest="text_translation", action="store_false",
                    help="don't load the subtitle (text) translator")
     p.add_argument("--exit-with-parent", action="store_true", help=argparse.SUPPRESS)
@@ -396,9 +450,13 @@ async def main():
                     os._exit(0)
         asyncio.get_running_loop().create_task(watchdog())
 
+    ensure_ytdlp(log)  # YouTube look-ahead needs an up-to-date yt-dlp
     tr = Transcriber(MODELS[args.model], args.max_tokens)
     print(f"Loading Whisper '{args.model}' (first run downloads it)...", flush=True)
     await tr(np.zeros(SR, np.float32))  # warm-up so the first caption is fast
+    if args.lookahead_model != args.model:
+        print(f"Loading Whisper '{args.lookahead_model}' for YouTube look-ahead...", flush=True)
+        await tr.segments(np.zeros(SR, np.float32), MODELS[args.lookahead_model])
     speakers = None
     if args.speakers and VoiceEncoder is not None:
         print("Loading speaker detection...", flush=True)
@@ -436,6 +494,40 @@ async def main():
                 s.buf = np.zeros(0, np.float32)
                 s.heard_speech = False
             print(f"Audio listening {'paused – using on-screen subtitles' if s.paused else 'resumed'}.", flush=True)
+        elif kind == "lookahead":
+            start_lookahead(s, msg.get("url", ""), float(msg.get("t") or 0))
+        elif kind == "lookahead_stop":
+            stop_lookahead(s)
+        elif kind == "player" and s.la is not None:
+            t = float(msg.get("t") or 0)
+            if not s.la.failed and not s.la.covers(t):
+                log(f"LOOKAHEAD jump to {t:.1f}s outside translated range: restarting there")
+                start_lookahead(s, s.la.url, t)
+            else:
+                s.la.player_update(t, time.time(), float(msg.get("rate") or 1.0),
+                                   bool(msg.get("paused")), bool(msg.get("seek")))
+
+    def start_lookahead(s, url, t):
+        stop_lookahead(s)
+        if not re.match(r"https://www\.youtube\.com/watch\?v=[\w-]{11}$", url):
+            return
+
+        async def send(obj):
+            try:
+                await s.ws.send(json.dumps(obj))
+            except websockets.ConnectionClosed:
+                pass
+        if speakers:
+            speakers.reset()
+        s.la = LookAhead(url, t, tr, MODELS[args.lookahead_model], speakers, send, log, good_segment)
+        s.buf = np.zeros(0, np.float32)
+        s.heard_speech = False
+        print(f"Look-ahead subtitles for {url} (from {t:.0f}s)", flush=True)
+
+    def stop_lookahead(s):
+        if s.la is not None:
+            s.la.stop()
+            s.la = None
 
     async def handler(ws):
         print("Browser connected.", flush=True)
@@ -446,13 +538,18 @@ async def main():
             await s.send("status", "Listening…")
             async for msg in ws:
                 if isinstance(msg, bytes):
-                    s.feed(np.frombuffer(msg, dtype=np.float32))
+                    chunk = np.frombuffer(msg, dtype=np.float32)
+                    if s.la is not None and not s.la.failed:
+                        s.la.tab_audio(chunk)  # look-ahead has it covered; voice mode rests
+                    else:
+                        s.feed(chunk)
                 else:
                     await handle_control(s, json.loads(msg))
         except websockets.ConnectionClosed:
             pass
         finally:
             s.closed = True
+            stop_lookahead(s)
             task.cancel()
             print("Browser disconnected.", flush=True)
 
