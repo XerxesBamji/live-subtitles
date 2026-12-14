@@ -12,7 +12,7 @@
 //      translation of the tab's audio as it plays, coloured by speaker.
 // The "Chrome" setting in the app can force one of these ("mode" from the translator).
 (() => {
-  const VERSION = 12;
+  const VERSION = 13;
   if (window.__liveSubsVersion === VERSION) return;
   window.__liveSubsVersion = VERSION;
   // An older copy may still be running in this tab (extension updated without a
@@ -597,6 +597,10 @@
         laReset();
         if (mode === "lookahead" || mode === "listen") setSubMode(false);
         finalText = partialText = "";
+        break;
+      case "translation": // English for the on-screen subtitle we sent
+        if (msg.id !== pendingId) return; // stale: the subtitle already changed
+        subEnglish = msg.text;
         break;
       case "partial":
         if (subMode || laActive()) return;
