@@ -28,6 +28,7 @@ Usage:
 import argparse
 import asyncio
 import difflib
+import hashlib
 import os
 import json
 import re
@@ -147,6 +148,20 @@ def good_segment(seg) -> bool:
 
 
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.log")
+EXT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extension")
+
+
+def extension_fingerprint() -> str:
+    """Changes whenever the extension's files on disk change (e.g. after an update),
+    so the extension can tell it should reload itself."""
+    h = hashlib.sha1()
+    for name in sorted(os.listdir(EXT_DIR)):
+        path = os.path.join(EXT_DIR, name)
+        if os.path.isfile(path) and name.endswith((".js", ".json", ".html")):
+            h.update(name.encode())
+            with open(path, "rb") as f:
+                h.update(f.read())
+    return h.hexdigest()[:12]
 
 # Chrome mode, chosen in the app window (written to this file; checked every second):
 #   auto      – on-screen subtitles if there are any, else YouTube look-ahead, else listening
@@ -587,6 +602,10 @@ async def main():
     asyncio.get_running_loop().create_task(watch_mode())
 
     async def handler(ws):
+        if ws.request is not None and ws.request.path == "/version":
+            # The extension asking whether its files changed (not a browser session).
+            await ws.send(json.dumps({"type": "ext_version", "fingerprint": extension_fingerprint()}))
+            return
         print("Browser connected.", flush=True)
         open(LOG_PATH, "w").write(f"model={args.model} max_chunk={args.max_chunk} pause={args.pause} mode={mode[0]}\n")
         s = Session(ws, tr, args, speakers)

@@ -7,6 +7,7 @@ Runs live_server.py in the background and lets you:
   • switch model (Small / Medium / Large)
   • choose how Chrome gets subtitles (automatic / on-screen subtitles / look-ahead / listening)
   • restart it, open its log, start the app at login, quit
+  • keeps itself up to date from GitHub (see updater.py)
 
 Closing the window keeps the translator running; click the Dock icon (or the
 menu bar icon, if visible) to bring the window back. Quit stops everything.
@@ -18,6 +19,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 import objc
 from AppKit import (
@@ -31,6 +33,7 @@ from Foundation import NSObject, NSTimer
 from PyObjCTools import AppHelper
 
 import desktop_capture as dc
+import updater
 
 # Show "Live Subtitles" (not "Python") in the app menu.
 NSBundle.mainBundle().infoDictionary()["CFBundleName"] = "Live Subtitles"
@@ -46,6 +49,9 @@ ICON_PATH = os.path.join(APP_PATH, "Contents", "Resources", "AppIcon.icns")
 AGENT_LABEL = "com.livesubtitles.app"
 AGENT_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{AGENT_LABEL}.plist")
 SHOW_NOTIFICATION = "com.livesubtitles.show"
+UPDATE_LOG = os.path.join(HERE, "update.log")
+FIRST_CHECK_S = 20          # after launch
+CHECK_EVERY_S = 3 * 3600    # then every 3 hours
 
 MODELS = [("small", "Small – fastest"), ("medium", "Medium – balanced"), ("large", "Large – most accurate")]
 
@@ -104,6 +110,9 @@ class Controller(NSObject):
         self.pending = {}          # UI updates queued by the watcher thread
         self.lock = threading.Lock()
         self.desktop = dc.DesktopSubtitles(self.set_desktop_status)
+        self.update_files = None   # downloaded update waiting to be installed
+        self.updating = False
+        self.next_check = time.time() + FIRST_CHECK_S
         return self
 
     # ---- app lifecycle --------------------------------------------------
@@ -143,7 +152,7 @@ class Controller(NSObject):
         NSApp.setMainMenu_(bar)
 
     def build_window(self):
-        W, H = 400, 470
+        W, H = 400, 492
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, W, H),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable,
@@ -189,6 +198,9 @@ class Controller(NSObject):
         sep2 = NSBox.alloc().initWithFrame_(NSMakeRect(16, H - 300, W - 32, 1))
         sep2.setBoxType_(2)
         v.addSubview_(sep2)
+        self.update_label = label(f"Version {updater.current_version()} · updates itself automatically",
+                                  NSMakeRect(20, 166, W - 40, 16), 11, color=GRAY)
+        v.addSubview_(self.update_label)
 
         v.addSubview_(label("Chrome", NSMakeRect(20, 138, 60, 20)))
         self.mode_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 132, 220, 28), False)
@@ -228,6 +240,7 @@ class Controller(NSObject):
         self.status_item.button().setTitle_("⏳")
         menu = NSMenu.alloc().init()
         for title, action in [("Show Window", "showWindow:"), ("Restart Translator", "restart:"),
+                              ("Check for Updates", "checkUpdates:"),
                               (None, None), ("Quit Live Subtitles", "quit:")]:
             if title is None:
                 menu.addItem_(NSMenuItem.separatorItem())
@@ -256,16 +269,98 @@ class Controller(NSObject):
             self.status_item.button().setTitle_(icon)
         if "line" in pending:
             self.last_line.setStringValue_(pending["line"])
+        if "update" in pending:
+            self.update_label.setStringValue_(pending["update"])
         if "desktop" in pending:
             self.desktop_status.setStringValue_(pending["desktop"])
             if not self.desktop.running:
                 self.desktop_btn.setTitle_("Start")
+        self.update_tick()
         try:
             self.desktop.tick()
         except Exception:
             import traceback
             with open(os.path.join(HERE, "desktop_errors.log"), "a") as f:
                 traceback.print_exc(file=f)
+
+    # ---- self-updating ---------------------------------------------------
+    @objc.python_method
+    def set_update_status(self, text):
+        with self.lock:
+            self.pending["update"] = text
+
+    @objc.python_method
+    def update_log(self, text):
+        with open(UPDATE_LOG, "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+
+    @objc.python_method
+    def idle(self):
+        return self.connections == 0 and not self.desktop.running
+
+    @objc.python_method
+    def update_tick(self):
+        """Called on the main thread every 0.3 s: start a check when due, and install a
+        downloaded update once nothing is being translated."""
+        if self.updating:
+            return
+        if self.update_files is not None and self.idle():
+            self.updating = True
+            threading.Thread(target=self.install_update, daemon=True).start()
+        elif self.update_files is None and time.time() >= self.next_check:
+            self.next_check = time.time() + CHECK_EVERY_S
+            self.updating = True
+            threading.Thread(target=self.check_update, daemon=True).start()
+
+    def checkUpdates_(self, _):
+        self.next_check = 0
+        self.set_update_status("Checking for updates…")
+
+    @objc.python_method
+    def check_update(self):
+        try:
+            status, files = updater.check()
+        except Exception as e:
+            status, files = f"check failed ({e})", []
+        ver = updater.current_version()
+        if status == "update":
+            self.update_log(f"update available: {files}")
+            self.update_files = files
+            if not self.idle():
+                self.set_update_status(f"Version {ver} · update downloaded, installs when you stop the subtitles")
+        elif status == "current":
+            self.set_update_status(f"Version {ver} · up to date")
+        else:
+            self.update_log(f"not updating: {status}")
+            self.set_update_status(f"Version {ver} · not updating: {status}")
+        self.updating = False
+
+    @objc.python_method
+    def install_update(self):
+        files, self.update_files = self.update_files, None
+        self.set_update_status("Installing update…")
+        try:
+            action = updater.apply(files, self.update_log)
+        except Exception as e:
+            self.update_log(f"install failed: {e}")
+            self.set_update_status("Update failed – see update.log")
+            self.updating = False
+            return
+        ver = updater.current_version()
+        self.update_log(f"installed {ver}, restarting: {action}")
+        if action in ("rebuild", "app"):
+            # Start a fresh copy of the app once this one has quit.
+            wait = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.5; done"
+            build = f"cd '{HERE}' && ./build_app.sh >> '{UPDATE_LOG}' 2>&1; " if action == "rebuild" else ""
+            cmd = f"{wait}; {build}open '{APP_PATH}'"
+            subprocess.Popen(["/bin/zsh", "-c", cmd], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            AppHelper.callAfter(NSApp.terminate_, None)
+            return
+        if action == "server":
+            AppHelper.callAfter(self.restart_, None)
+        self.set_update_status(f"Version {ver} · updated just now")
+        self.updating = False
 
     @objc.python_method
     def set_desktop_status(self, text):

@@ -12,9 +12,12 @@
 //      translation of the tab's audio as it plays, coloured by speaker.
 // The "Chrome" setting in the app can force one of these ("mode" from the translator).
 (() => {
-  const VERSION = 13;
-  if (window.__liveSubsVersion === VERSION) return;
+  const VERSION = 14;
+  // Already running in this tab? (Unless that copy belongs to an extension that has
+  // since reloaded itself after an update: then it's cut off and we replace it.)
+  if (window.__liveSubsVersion === VERSION && window.__liveSubsAlive?.()) return;
   window.__liveSubsVersion = VERSION;
+  window.__liveSubsAlive = () => { try { return !!chrome.runtime.id; } catch { return false; } };
   // An older copy may still be running in this tab (extension updated without a
   // page refresh): tell it to shut down so the two don't fight over the subtitles.
   window.dispatchEvent(new Event("live-subs-replaced"));

@@ -52,3 +52,49 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   if (id === tabId) stop();
 });
 
+
+// ---------------------------------------------------------------- self-update
+// The Live Subtitles app updates the project folder from GitHub. Chrome doesn't
+// notice changed files in an unpacked extension, so once a minute (while the
+// subtitles are off) ask the translator for a fingerprint of the extension's files
+// on disk, and reload if it changed since we were loaded.
+
+function askFingerprint() {
+  return new Promise((resolve) => {
+    let ws;
+    try {
+      ws = new WebSocket("ws://localhost:8765/version");
+    } catch {
+      return resolve(null);
+    }
+    const timer = setTimeout(() => { try { ws.close(); } catch {} resolve(null); }, 3000);
+    ws.onmessage = (e) => {
+      clearTimeout(timer);
+      let fp = null;
+      try { fp = JSON.parse(e.data).fingerprint || null; } catch {}
+      ws.close();
+      resolve(fp);
+    };
+    ws.onerror = () => { clearTimeout(timer); resolve(null); };
+  });
+}
+
+async function checkForUpdate() {
+  if (await isActive()) return; // never interrupt subtitles that are on
+  const fp = await askFingerprint();
+  if (!fp) return; // translator not running
+  const { loadedFingerprint } = await chrome.storage.local.get("loadedFingerprint");
+  await chrome.storage.local.set({ loadedFingerprint: fp });
+  if (loadedFingerprint && loadedFingerprint !== fp) chrome.runtime.reload();
+}
+
+// Freshly loaded (installed, reloaded, or Chrome started): we're running what's on disk.
+async function freshlyLoaded() {
+  await chrome.storage.local.remove("loadedFingerprint");
+  checkForUpdate();
+}
+chrome.runtime.onInstalled.addListener(freshlyLoaded);
+chrome.runtime.onStartup.addListener(freshlyLoaded);
+
+chrome.alarms.create("update-check", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === "update-check") checkForUpdate(); });

@@ -118,16 +118,22 @@ If YouTube on-screen subtitles (CC) are on, those are translated instead.
 
 ## Updating
 
-On any Mac, run this in the project folder:
+**It updates itself.** The app checks GitHub a few seconds after it opens and then every 3 hours. When there's a new version, it downloads it and installs it once you're not using the subtitles. If needed, it restarts the translator or reopens itself. The Chrome extension notices the new files within a minute (while it's switched off) and reloads itself. The version, and whether it's up to date, is shown in the app window. To check straight away, use **Check for Updates** in the menu bar icon's menu.
+
+It skips updating (and says why in the window) when:
+- the project folder has your own edits, or is on a branch other than `main`;
+- GitHub needs you to sign in again: run `git pull` once in Terminal.
+
+Details are in `update.log` in the project folder.
+
+**Updating by hand** (or if self-updating says it can't), run this in the project folder:
 
 ```bash
 cd ~/Documents/translatoryoutube
 git pull && ./setup.sh
 ```
 
-Then reopen the app. If the Chrome extension changed:
-1. Click **↻** on it at `chrome://extensions`.
-2. Refresh the YouTube tab.
+Then reopen the app, click **↻** on the extension at `chrome://extensions`, and refresh the YouTube tab.
 
 ## Troubleshooting
 
