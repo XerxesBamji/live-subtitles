@@ -51,6 +51,8 @@ MODELS = [("small", "Small – fastest"), ("medium", "Medium – balanced"), ("l
 
 # How the Chrome extension gets subtitles. Read live by the translator (no restart needed).
 MODE_PATH = os.path.join(HERE, ".chrome_mode")
+# Battery saver: lighter model for YouTube look-ahead and no in-progress captions.
+SAVER_PATH = os.path.join(HERE, ".battery_saver")
 CHROME_MODES = [
     ("auto", "Automatic – best available"),
     ("subtitles", "On-screen subtitles only"),
@@ -205,9 +207,14 @@ class Controller(NSObject):
         v.addSubview_(self.popup)
 
         self.login_box = NSButton.checkboxWithTitle_target_action_("Open at login", self, "toggleLogin:")
-        self.login_box.setFrame_(NSMakeRect(18, 60, 200, 22))
+        self.login_box.setFrame_(NSMakeRect(18, 60, 150, 22))
         self.login_box.setState_(1 if os.path.exists(AGENT_PATH) else 0)
         v.addSubview_(self.login_box)
+
+        self.saver_box = NSButton.checkboxWithTitle_target_action_("Battery saver (runs cooler)", self, "toggleSaver:")
+        self.saver_box.setFrame_(NSMakeRect(170, 60, 220, 22))
+        self.saver_box.setState_(1 if os.path.exists(SAVER_PATH) else 0)
+        v.addSubview_(self.saver_box)
 
         for i, (title, action) in enumerate(
                 [("Restart", "restart:"), ("Open Log", "openLog:"), ("Quit", "quit:")]):
@@ -296,6 +303,13 @@ class Controller(NSObject):
             open(PREFS_PATH, "w").write(model)
             self.restart_(None)
 
+    def toggleSaver_(self, sender):
+        if sender.state():
+            open(SAVER_PATH, "w").write("on")
+        elif os.path.exists(SAVER_PATH):
+            os.remove(SAVER_PATH)
+        self.restart_(None)
+
     def chromeModeChanged_(self, sender):
         # The translator picks this up within a second and tells the extension.
         open(MODE_PATH, "w").write(CHROME_MODES[sender.indexOfSelectedItem()][0])
@@ -325,8 +339,13 @@ class Controller(NSObject):
         self.connections = 0
         self.set_state("⏳", ORANGE, f"Loading {self.model} model…")
         env = dict(os.environ, PYTHONWARNINGS="ignore", PYTHONUNBUFFERED="1")
+        cmd = [PYTHON, SERVER, "--model", self.model, "--exit-with-parent"]
+        if os.path.exists(SAVER_PATH):
+            # Look-ahead with Medium (or Small) instead of Large: about half the work,
+            # and Large isn't loaded at all. Captions only appear once a line is complete.
+            cmd += ["--lookahead-model", "small" if self.model == "small" else "medium", "--no-partials"]
         self.proc = subprocess.Popen(
-            [PYTHON, SERVER, "--model", self.model, "--exit-with-parent"],
+            cmd,
             cwd=HERE, env=env, text=True, bufsize=1,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         threading.Thread(target=self.watch, args=(self.proc,), daemon=True).start()

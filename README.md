@@ -109,7 +109,8 @@ If YouTube on-screen subtitles (CC) are on, those are translated instead.
   - *Small:* fastest, rougher translation
   - *Medium:* balanced (recommended)
   - *Large:* most accurate, about 2× slower
-  - YouTube look-ahead always uses Large (it has time to), whatever you choose here
+  - YouTube look-ahead uses Large (it has time to), whatever you choose here, unless Battery saver is on
+- **Battery saver (runs cooler):** for laptops that get hot. YouTube look-ahead uses Medium instead of Large, which is about half the work and slightly less accurate. Listening only shows each line once it's complete, without the in-progress text. Ticking it restarts the translator.
 - **Open at login:** starts the app automatically when you log in.
 - **Restart / Open Log:** use these if something seems stuck.
 

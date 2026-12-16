@@ -38,7 +38,7 @@ YTDLP = os.path.join(HERE, "bin", "yt-dlp")
 
 WINDOW_S = 24.0          # audio per Whisper call (Whisper works in 30 s windows)
 LIVE_WINDOW_S = 8.0      # live: smaller windows so cues are ready well before the viewer
-VOD_AHEAD_MAX_S = 240.0  # don't translate more than this far ahead of the viewer
+VOD_AHEAD_MAX_S = 90.0   # don't translate more than this far ahead (a long sprint heats laptops)
 READY_AHEAD_S = 8.0      # "ready" once this much is translated ahead of the viewer
 LIVE_LEAD_IN_S = 20.0    # live: start fetching this far before the viewer's position
 SYNC_GIVE_UP = 10        # live: failed matches (≈3 s apart) before falling back to listening
